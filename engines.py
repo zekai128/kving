@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from attention import MyAttention
 from serialpreallockvattention import SerialPreallocKVAttention
 from staticbatchpreallockvattention import StaticBatchPreallocKVAttention
+from continuousbatchkvattention import ContinuousBatchKVAttention
 
 import torch
 
@@ -297,10 +298,120 @@ class StaticBatchEngine(Engine):
         return result
 
 
+def load_continuous_batch_model(max_batch: int, name: str = "gpt2", device: str = "cuda"):
+    from transformers import GPT2LMHeadModel
+    model = GPT2LMHeadModel.from_pretrained(name).to(device)
+    model.eval()
+    for block in model.transformer.h:
+        block.attn = ContinuousBatchKVAttention(block.attn, max_batch=max_batch)
+    return model
+
+
+@dataclass
+class Running:
+    """A request occupying a slot. Length, cache_pos and "finished?" are derived from these two."""
+    req: Request
+    generated: list[int] = field(default_factory=list)   # tokens produced so far
+
+
+class ContinuousBatchEngine(Engine):
+    """Step 3: continuous batching with fixed slots (Orca-style iteration-level scheduling).
+
+    Each of the max_batch cache rows is a slot. A finished request frees its slot at once;
+    a waiting request takes a free slot on the next step. Each step is EITHER a prefill of one
+    new request into a free slot, OR one decode token for every running request.
+    """
+
+    MAX_SEQ_LEN = 1024
+
+    def __init__(self, max_batch: int = 8):
+        self.max_batch = max_batch
+        self.model = load_continuous_batch_model(max_batch)
+        self.device = self.model.device
+        self.waiting: deque[Request] = deque()
+
+        # slot table: slots[s] is the request running in cache row s, or None if the slot is free
+        self.slots: list[Running | None] = [None] * max_batch
+
+
+    def add_request(self, req):
+        self.waiting.append(req)
+
+    def has_work(self):
+        return any(r is not None for r in self.slots) or bool(self.waiting)
+
+    @torch.no_grad()
+    def step(self):
+        result = StepResult(tokens=[])
+
+        # prefill first: admit one newcomer per step while a slot is free and someone waits
+        free = next((s for s, r in enumerate(self.slots) if r is None), None)
+        if free is not None and self.waiting:
+            self._prefill(free, self.waiting.popleft(), result)
+        else:
+            self._decode(result)
+
+        # KV used: cached tokens of running requests (all but each one's newest token).
+        # Reserved: the whole preallocated buffer.
+        result.kv_tokens_used = sum(len(r.req.prompt) + len(r.generated) - 1
+                                    for r in self.slots if r is not None)
+        result.kv_tokens_reserved = self.max_batch * self.MAX_SEQ_LEN
+        return result
+
+    def _finish_if_done(self, slot: int, result: StepResult):
+        r = self.slots[slot]
+        if len(r.generated) == r.req.output_len:
+            result.finished.append(r.req.id)
+            self.slots[slot] = None             # the slot is free for the next step
+
+    def _prefill(self, slot: int, req: Request, result: StepResult):
+        """Run the prompt of `req` into `slot`; record its first token."""
+        T = len(req.prompt)
+        assert T + req.output_len <= self.MAX_SEQ_LEN, "request exceeds context"
+        input_ids = torch.tensor([req.prompt], dtype=torch.long, device=self.device)     # [1, T]
+        position_ids = torch.arange(T, device=self.device)[None, :]                       # [1, T]
+        slot_ids = torch.tensor([slot], dtype=torch.long, device=self.device)             # [1]
+        logits = self.model(input_ids, position_ids=position_ids, prefill=True,
+                            slot_ids=slot_ids, use_cache=False).logits                     # [1, T, V]
+        token = logits[0, -1].argmax().item()                                              # waits for the GPU
+
+        self.slots[slot] = Running(req, [token])
+        result.admitted.append(req.id)
+        result.tokens.append((req.id, token))
+        result.num_prefill_tokens = T
+        self._finish_if_done(slot, result)      # output_len == 1 finishes on its prefill
+
+    def _decode(self, result: StepResult):
+        """One token for every running slot."""
+        # TODO: build the batch from the occupied slots (keep the slot order; you need it below)
+        #   slot_ids  [B]     long: which cache row each batch row uses
+        #   cache_pos [B]     long: column of each row's newest token (see the invariant)
+        #   input_ids [B, 1]  long: each row's newest token
+        slot_ids = cache_pos = input_ids = None
+        occupied = [i for i in range(len(self.slots)) if self.slots[i] is not None]   # CPU list, batch order
+        slot_ids = torch.tensor(occupied, dtype=torch.long, device=self.device)
+        cache_pos = torch.tensor([len(r.generated) + len(r.req.prompt) - 1 for r in self.slots if r is not None], dtype=torch.long, device=self.device)
+        input_ids = torch.tensor([[r.generated[-1]] for r in self.slots if r is not None], dtype=torch.long, device=self.device)
+
+        logits = self.model(input_ids, position_ids=cache_pos[:, None], prefill=False,
+                            slot_ids=slot_ids, cache_pos=cache_pos, use_cache=False).logits  # [B, 1, V]
+        next_tokens = logits[:, -1].argmax(-1).tolist()                                     # waits for the GPU
+
+        # map each batch row's token back to its slot
+        result.num_decode_tokens = len(next_tokens)
+        for b, slot in enumerate(occupied):
+            r = self.slots[slot]
+            r.generated.append(next_tokens[b])
+            result.tokens.append((r.req.id, next_tokens[b]))
+            self._finish_if_done(slot, result)      # == output_len → report finished, free the slot
+
+
+
 # name -> zero-argument constructor; add your engines here
 ENGINES = {
     "dummy": DummyEngine,
     "no_cache": NoCacheEngine,
     "serial_kv": SerialPreallocKVCacheEngine,
     "static_b8": StaticBatchEngine,
+    "continuous_b8": ContinuousBatchEngine,
 }
