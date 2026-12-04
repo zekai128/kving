@@ -7,11 +7,14 @@ import random
 
 import torch
 
-from paged_attention_ext import paged_attention, paged_attention_ref
+from paged_attention_ext import paged_attention, paged_attention_v2, paged_attention_ref
+
+KERNELS = {"v1": paged_attention, "v2": paged_attention_v2}
 
 NUM_BLOCKS, BLOCK_SIZE, H, D = 2048, 16, 12, 64     # bigger than the engine's pool so timing cases fit
 SCALE = 1.0 / math.sqrt(D)
 TOL = 1e-4
+PEAK_GBS = 504     # RTX 4070 Super: 192-bit GDDR6X at 21 Gb/s
 
 
 def make_case(seq_lens, seed=0):
@@ -59,19 +62,31 @@ def main():
     all_ok = True
     for name, lens in cases.items():
         args = make_case(lens)
-        out = paged_attention(*args, SCALE)
-        torch.cuda.synchronize()
-        diff = (out - paged_attention_ref(*args, SCALE)).abs().max().item()
-        ok = diff < TOL
-        all_ok &= ok
-        print(f"{'OK  ' if ok else 'FAIL'} {name:32s} max abs diff {diff:.2e}")
+        ref = paged_attention_ref(*args, SCALE)
+        for kname, kernel in KERNELS.items():
+            out = kernel(*args, SCALE)
+            torch.cuda.synchronize()
+            diff = (out - ref).abs().max().item()
+            ok = diff < TOL
+            all_ok &= ok
+            print(f"{'OK  ' if ok else 'FAIL'} {kname} {name:32s} max abs diff {diff:.2e}")
 
-    print("\ntiming, one layer's decode attention (ms):")
-    for B, lo, hi in [(8, 100, 400), (19, 100, 800), (32, 100, 800)]:
-        args = make_case([rng.randint(lo, hi) for _ in range(B)])
+    # Bandwidth: the kernel must read every cached K and V row once (plus q, out, block tables,
+    # which are tiny). bytes / time = achieved bandwidth; compare with the GPU's peak.
+    print(f"\ntiming, one layer's decode attention (peak DRAM bandwidth {PEAK_GBS} GB/s):")
+    print(f"  {'B':>3} {'lens':>10} {'KV MB':>7} {'ref ms':>8} {'v1 ms':>7} {'v1 GB/s':>8} {'v2 ms':>7} {'v2 GB/s':>8} {'v2 %peak':>9} {'v2/v1':>6}")
+    for B, lo, hi in [(1, 1024, 1024), (4, 100, 400), (8, 100, 400), (8, 800, 1000),
+                      (19, 100, 800), (32, 100, 800), (32, 800, 1000)]:
+        lens = [rng.randint(lo, hi) for _ in range(B)]
+        args = make_case(lens)
         t_ref = time_ms(lambda: paged_attention_ref(*args, SCALE))
-        t_ker = time_ms(lambda: paged_attention(*args, SCALE))
-        print(f"  B={B:2d} lens {lo}..{hi}: reference {t_ref:.3f}  kernel {t_ker:.3f}")
+        t1 = time_ms(lambda: paged_attention(*args, SCALE))
+        t2 = time_ms(lambda: paged_attention_v2(*args, SCALE))
+        kv_bytes = sum(lens) * H * D * 4 * 2                  # K and V, fp32
+        gbs1 = kv_bytes / (t1 * 1e-3) / 1e9
+        gbs2 = kv_bytes / (t2 * 1e-3) / 1e9
+        print(f"  {B:3d} {f'{lo}..{hi}':>10} {kv_bytes / 1e6:7.1f} {t_ref:8.3f} {t1:7.3f} {gbs1:8.0f} "
+              f"{t2:7.3f} {gbs2:8.0f} {100 * gbs2 / PEAK_GBS:8.0f}% {t1 / t2:5.2f}x")
 
     print("\nALL OK" if all_ok else "\nSOME CASES FAILED")
 

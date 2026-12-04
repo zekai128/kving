@@ -1,6 +1,6 @@
 """Build/import the paged attention CUDA extension, plus a PyTorch reference.
 
-    from paged_attention_ext import paged_attention, paged_attention_ref
+    from paged_attention_ext import paged_attention, paged_attention_v2, paged_attention_ref
 
 The first import compiles paged_attention.cu (~1 min); later imports reuse the cached build
 unless the .cu file changed. Build dir: ~/.cache/torch_extensions/.
@@ -27,6 +27,11 @@ def paged_attention(q, k_pool, v_pool, block_tables, seq_lens, scale):
     """CUDA kernel. q [B, H, D]; pools [num_blocks, block_size, H, D]; block_tables [B, max_blocks]
     int64; seq_lens [B] int64 (= cache_pos + 1). Returns [B, H, D]."""
     return _ext.paged_attention(q, k_pool, v_pool, block_tables, seq_lens, scale)
+
+
+def paged_attention_v2(q, k_pool, v_pool, block_tables, seq_lens, scale):
+    """v2 kernel (step 5 optimizations). Same contract as paged_attention."""
+    return _ext.paged_attention_v2(q, k_pool, v_pool, block_tables, seq_lens, scale)
 
 
 def paged_attention_ref(q, k_pool, v_pool, block_tables, seq_lens, scale):

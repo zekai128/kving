@@ -21,7 +21,7 @@ class PagedKVAttention(nn.Module):
     The engine owns the block tables; attention is a pure computation.
     """
 
-    def __init__(self, orig, num_blocks: int = 512, block_size: int = 16):
+    def __init__(self, orig, num_blocks: int = 512, block_size: int = 16, use_kernel: bool = False):
         super().__init__()
         self.c_attn = orig.c_attn      # Conv1D 768 -> 2304 (fused Q, K, V)
         self.c_proj = orig.c_proj      # Conv1D 768 -> 768 (output projection)
@@ -36,6 +36,13 @@ class PagedKVAttention(nn.Module):
         shape = (num_blocks, block_size, self.n_heads, self.head_dim)
         self.k_pool = torch.zeros(shape, device=device)
         self.v_pool = torch.zeros(shape, device=device)
+
+        # Step 5: decode attention with the CUDA kernel instead of gather + mask + softmax.
+        # Imported here so engines that don't use it never build the extension.
+        self.kernel = None
+        if use_kernel:
+            from paged_attention_ext import paged_attention
+            self.kernel = paged_attention
 
     def _split_heads(self, x, B, T):
         # [B, T, 768] -> [B, 12, T, 64]
@@ -77,6 +84,14 @@ class PagedKVAttention(nn.Module):
             # k[:, :, 0, :]: drop the T == 1 dim -> [B, 12, 64], one row per new token
             self.k_pool.view(-1, self.n_heads, self.head_dim)[slot_mapping] = k[:, :, 0, :]
             self.v_pool.view(-1, self.n_heads, self.head_dim)[slot_mapping] = v[:, :, 0, :]
+
+            if self.kernel is not None:
+                # reads K/V straight from the pools through block_tables; no gather, no padding
+                seq_lens = cache_pos + 1                                       # tokens cached per row, incl. the new one
+                attn_out = self.kernel(q[:, :, 0, :].contiguous(), self.k_pool, self.v_pool,
+                                       block_tables, seq_lens, 1.0 / math.sqrt(self.head_dim))   # [B, 12, 64]
+                out = self.c_proj(self._merge_heads(attn_out[:, :, None, :], B, T))
+                return out, None
 
             # gather each row's blocks into a padded rectangle (copy)
             #   pool[block_tables]  [B, nb, 16, 12, 64]  each block ID -> its whole block

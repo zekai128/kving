@@ -408,12 +408,14 @@ class ContinuousBatchEngine(Engine):
 
 
 
-def load_paged_model(num_blocks: int, block_size: int, name: str = "gpt2", device: str = "cuda"):
+def load_paged_model(num_blocks: int, block_size: int, use_kernel: bool = False,
+                     name: str = "gpt2", device: str = "cuda"):
     from transformers import GPT2LMHeadModel
     model = GPT2LMHeadModel.from_pretrained(name).to(device)
     model.eval()
     for block in model.transformer.h:
-        block.attn = PagedKVAttention(block.attn, num_blocks=num_blocks, block_size=block_size)
+        block.attn = PagedKVAttention(block.attn, num_blocks=num_blocks, block_size=block_size,
+                                      use_kernel=use_kernel)
     return model
 
 @dataclass
@@ -445,9 +447,10 @@ class PagedEngine(Engine):
     NUM_BLOCKS = 512
     BLOCK_SIZE = 16
     MAX_RUNNING = 32
+    USE_KERNEL = False      # step 5 subclass flips this
 
     def __init__(self):
-        self.model = load_paged_model(self.NUM_BLOCKS, self.BLOCK_SIZE)
+        self.model = load_paged_model(self.NUM_BLOCKS, self.BLOCK_SIZE, use_kernel=self.USE_KERNEL)
         self.device = self.model.device
         self.waiting: deque[Seq] = deque()
 
@@ -565,6 +568,12 @@ class PagedEngine(Engine):
                 self._finish(seq, result)
 
 
+class PagedKernelEngine(PagedEngine):
+    """Step 5: PagedEngine, with decode attention done by the paged attention CUDA kernel
+    (paged_attention.cu). Scheduling, blocks and prefill are unchanged."""
+    USE_KERNEL = True
+
+
 # name -> zero-argument constructor; add your engines here
 ENGINES = {
     "dummy": DummyEngine,
@@ -573,4 +582,5 @@ ENGINES = {
     "static_b8": StaticBatchEngine,
     "continuous_b8": ContinuousBatchEngine,
     "paged": PagedEngine,
+    "paged_kernel": PagedKernelEngine,
 }
