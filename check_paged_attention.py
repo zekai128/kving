@@ -38,16 +38,31 @@ def make_case(seq_lens, seed=0):
     return q, k_pool, v_pool, block_tables, lens
 
 
+_L2_FLUSH = None
+
+
 def time_ms(fn, iters=100):
+    """Median time of one call with a cold L2. The 4070 Super's L2 is 48 MB: timing the same
+    inputs back to back would serve small cases from L2 and report more than DRAM bandwidth
+    (we saw 146% of peak). In the engine each layer's KV is evicted by the other 11 layers'
+    before it's read again, so cold L2 is the realistic case. Reading a 256 MB buffer before
+    each call flushes L2 (a read, not a write: a zeroing flush leaves 48 MB of dirty lines that
+    get written back during the kernel and slow it down). Per-call events keep the flush out of
+    the measurement."""
+    global _L2_FLUSH
+    if _L2_FLUSH is None:
+        _L2_FLUSH = torch.ones(256 * 1024 * 1024 // 4, dtype=torch.float32, device="cuda")
     for _ in range(10):
         fn()
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for s, e in zip(starts, ends):
+        _L2_FLUSH.sum()
+        s.record()
         fn()
-    end.record()
+        e.record()
     torch.cuda.synchronize()
-    return start.elapsed_time(end) / iters
+    return sorted(s.elapsed_time(e) for s, e in zip(starts, ends))[iters // 2]
 
 
 def main():

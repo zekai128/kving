@@ -27,6 +27,7 @@
 constexpr int HEAD_DIM = 64;
 constexpr int MAX_LEN = 1024;
 constexpr int V2_DIMS_PER_THREAD = 16;
+constexpr int V2_BLOCK_SIZE = 16;      // v2's V loop walks one KV block per iteration (unrolled)
 
 __global__ void paged_attention_kernel(
     const float* __restrict__ q,
@@ -304,23 +305,32 @@ __global__ void paged_attention_v2_kernel(
 
     __syncthreads();
 
-    // perform weighted average with attention scores into V.
-    attn_aggregation_cache[tid] = 0.0f;
-    for (int i = 0; i < seq_len; i++) {
-        int req_block_id = i / block_size;
-        int block_id = block_tables[batch_index * max_blocks + req_block_id];
-        int block_offset = i % block_size;
+    // optimized weighted average with attention scores into V, load multiple values from global v in parallel.
+    // Each thread owns output dim tid and walks the sequence one KV block (V2_BLOCK_SIZE tokens)
+    // per iteration, loading that dim for every token of the block: 16 independent loads in flight.
+    float v_dim_acc = 0.0f;
+    for (int i = 0; i < seq_len; i += V2_BLOCK_SIZE) {       // i = first token of logical block i / 16
+        int block_id = block_tables[batch_index * max_blocks + i / V2_BLOCK_SIZE];
+        int block_base = block_id * pool_strides[0] + head_index * pool_strides[2] + tid;
 
-        int pool_offset = block_id * pool_strides[0] + block_offset * pool_strides[1] + head_index * pool_strides[2] + tid;
+        float v_reg[V2_BLOCK_SIZE];
+        #pragma unroll
+        for (int d = 0; d < V2_BLOCK_SIZE; d++) {
+            // the last block's tail is allocated memory, so loading it is safe; its scores aren't
+            v_reg[d] = v_pool[block_base + d * pool_strides[1]];
+        }
 
-        attn_aggregation_cache[tid] += attn_scores[i] * v_pool[pool_offset];
+        #pragma unroll
+        for (int d = 0; d < V2_BLOCK_SIZE; d++) {
+            if (i + d < seq_len) {   // attn_scores past seq_len are uninitialized shared memory
+                v_dim_acc += attn_scores[i + d] * v_reg[d];
+            }
+        }
     }
-
-    __syncthreads();
 
     // write each head dim to the correct position in out.
     int out_offset = batch_index * q_strides[0] + head_index * q_strides[1] + tid;
-    out[out_offset] = attn_aggregation_cache[tid];
+    out[out_offset] = v_dim_acc;
 }
 
 
@@ -389,6 +399,8 @@ torch::Tensor paged_attention(torch::Tensor q, torch::Tensor k_pool, torch::Tens
 
 torch::Tensor paged_attention_v2(torch::Tensor q, torch::Tensor k_pool, torch::Tensor v_pool,
                                  torch::Tensor block_tables, torch::Tensor seq_lens, double scale) {
+    TORCH_CHECK(k_pool.dim() == 4 && k_pool.size(1) == V2_BLOCK_SIZE,
+                "paged_attention_v2 is compiled for block_size ", V2_BLOCK_SIZE);
     return run_paged_attention(paged_attention_v2_kernel, q, k_pool, v_pool, block_tables, seq_lens, scale);
 }
 
