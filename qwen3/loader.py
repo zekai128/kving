@@ -2,6 +2,7 @@
 
 load_qwen3() -> (model, cfg, snapshot_dir). The model is built directly on the GPU in bf16
 (no CPU copy of the weights), then every checkpoint tensor is copied in by name with strict checks.
+Smoke test from the repo root: python -m qwen3.loader
 """
 
 import dataclasses
@@ -12,7 +13,7 @@ import torch
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 
-from model import Qwen3, Qwen3Config
+from qwen3.model import Qwen3, Qwen3Config
 
 MODEL_ID = "Qwen/Qwen3-1.7B"
 

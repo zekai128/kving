@@ -4,7 +4,7 @@
 2. Greedy generation: our full-recompute loop vs HF generate(); at the first divergence,
    check whether it happened at a near-tie (bf16 noise) or a real disagreement (a bug).
 
-Our attention is forced onto the Flash SDPA backend. Run from qwen3/: python check_qwen3.py
+Our attention is forced onto the Flash SDPA backend. Run from the repo root: python -m qwen3.check_qwen3
 """
 
 import os
@@ -18,7 +18,7 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from loader import load_qwen3
+from qwen3.loader import load_qwen3
 
 # Two candidates whose logits are within this gap count as a near-tie: bf16 noise may flip them.
 # Calibrated 2026-12-31 against an fp32 HF reference on the 4096-token prompt: HF bf16 alone
